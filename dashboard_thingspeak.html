@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Monitor Kualitas Air IoT</title>
+<style>
+  :root {
+    --bg:#0b1220; --card:#131c2e; --line:#223049; --text:#e6edf7; --muted:#8a9bb4;
+    --ok:#22c55e; --warn:#f59e0b; --bad:#ef4444;
+  }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { background:var(--bg); color:var(--text); padding:24px 16px 32px;
+         font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif; }
+  .wrap { max-width:960px; margin:auto; }
+  header { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:20px; }
+  h1 { font-size:1.25rem; letter-spacing:.5px; }
+  .sub { color:var(--muted); font-size:.85rem; margin-top:2px; }
+  .badge { display:flex; align-items:center; gap:8px; padding:6px 14px; border-radius:999px;
+           background:var(--card); border:1px solid var(--line); font-size:.85rem; }
+  .dot { width:10px; height:10px; border-radius:50%; background:var(--muted); }
+  .toolbar { display:flex; justify-content:flex-end; align-items:center; gap:6px; margin-bottom:12px;
+             color:var(--muted); font-size:.8rem; }
+  .toolbar button { background:var(--card); color:var(--muted); border:1px solid var(--line);
+                    border-radius:8px; padding:5px 12px; cursor:pointer; font-size:.8rem; }
+  .toolbar button.active { color:var(--text); border-color:#38bdf8; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(380px,1fr)); gap:16px; }
+  @media (max-width:440px){ .grid { grid-template-columns:1fr; } }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:18px; }
+  .top { display:flex; justify-content:space-between; align-items:flex-end; }
+  .label { color:var(--muted); font-size:.8rem; letter-spacing:1.2px; text-transform:uppercase; }
+  .value { font-size:2.6rem; font-weight:700; line-height:1.1; }
+  .unit { color:var(--muted); font-size:1rem; margin-left:4px; font-weight:400; }
+  .minmax { text-align:right; color:var(--muted); font-size:.78rem; line-height:1.5; }
+  canvas { width:100%; height:170px; display:block; margin-top:14px; }
+  footer { margin-top:18px; color:var(--muted); font-size:.8rem; text-align:center; line-height:1.7; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>MONITOR KUALITAS AIR</h1>
+      <div class="sub">Dashboard IoT Perikanan &middot; NodeMCU V3 &amp; ThingSpeak</div>
+    </div>
+    <div class="badge"><span class="dot" id="dot"></span><span id="status">Memuat status air...</span></div>
+  </header>
+
+  <div class="toolbar">
+    Tampilkan:
+    <button data-n="20">20</button>
+    <button data-n="60" class="active">60</button>
+    <button data-n="120">120</button>
+    <button data-n="300">300</button>
+    data terakhir
+  </div>
+
+  <div class="grid" id="grid"></div>
+
+  <footer>
+    <div id="lastUpdate">Mengambil data dari ThingSpeak...</div>
+    <div>Pembaruan otomatis setiap 15 detik</div>
+  </footer>
+</div>
+
+<script>
+// ===================== KONFIGURASI =====================
+const CHANNEL_ID   = "MASUKKAN_CHANNEL_ID";
+const READ_API_KEY = "MASUKKAN_READ_API_KEY";   // kosongkan "" jika channel Public
+const REFRESH_MS   = 15000;
+let   jumlahData   = 60;
+
+// Tambah sensor baru: cukup tambah satu baris (field = nomor field ThingSpeak)
+const SENSORS = [
+  { field:'field1', label:'Suhu Air',  unit:'\u00B0C', color:'#f97316', dec:1 },
+  { field:'field2', label:'Kadar TDS', unit:'ppm',     color:'#22d3ee', dec:0 }
+];
+
+// Aturan status air (berdasarkan TDS). Ubah sesuai kebutuhan.
+function evaluasiStatus(latest) {
+  const tds = latest.field2;
+  if (tds === null) return { text:'Data TDS belum tersedia', color:'#8a9bb4' };
+  if (tds <= 500)   return { text:'Status: Air Tawar Normal', color:'#22c55e' };
+  return { text:'Status: Kadar Zat Terlarut Tinggi', color:'#f59e0b' };
+}
+
+// ===================== BANGUN KARTU =====================
+const grid = document.getElementById('grid');
+SENSORS.forEach(s => {
+  s.data = []; s.times = [];
+  const el = document.createElement('div');
+  el.className = 'card';
+  el.innerHTML =
+    '<div class="top"><div><div class="label">'+s.label+'</div>'+
+    '<div class="value"><span id="v_'+s.field+'">--</span><span class="unit">'+s.unit+'</span></div></div>'+
+    '<div class="minmax">Min <b id="mn_'+s.field+'">--</b><br>Maks <b id="mx_'+s.field+'">--</b></div></div>'+
+    '<canvas></canvas>';
+  grid.appendChild(el);
+  s.canvas = el.querySelector('canvas');
+});
+
+// ===================== GRAFIK (tanpa library) =====================
+function fmtJam(t) {
+  return t.toLocaleTimeString('id-ID', { hour:'2-digit', minute:'2-digit' });
+}
+
+function drawChart(s) {
+  const c = s.canvas, dpr = window.devicePixelRatio || 1;
+  const w = c.clientWidth, h = c.clientHeight;
+  c.width = w * dpr; c.height = h * dpr;
+  const g = c.getContext('2d');
+  g.scale(dpr, dpr);
+  g.clearRect(0, 0, w, h);
+
+  const n = s.data.length;
+  const pts = s.data.filter(v => v !== null);
+  const padL = 38, padR = 8, padT = 8, padB = 20;
+  const pw = w - padL - padR, ph = h - padT - padB;
+
+  let lo = pts.length ? Math.min(...pts) : 0;
+  let hi = pts.length ? Math.max(...pts) : 1;
+  if (hi - lo < 1) { lo -= 0.5; hi += 0.5; }
+  const m = (hi - lo) * 0.15; lo -= m; hi += m;
+
+  g.font = '10px system-ui'; g.fillStyle = '#8a9bb4'; g.strokeStyle = '#223049'; g.lineWidth = 1;
+  for (let i = 0; i <= 3; i++) {
+    const y = padT + ph * i / 3;
+    g.beginPath(); g.moveTo(padL, y); g.lineTo(w - padR, y); g.stroke();
+    g.fillText((hi - (hi - lo) * i / 3).toFixed(s.dec), 2, y + 3);
+  }
+  if (n < 2 || pts.length < 2) return;
+
+  // label waktu: awal, tengah, akhir
+  [0, Math.floor((n - 1) / 2), n - 1].forEach((i, k) => {
+    const x = padL + pw * i / (n - 1);
+    const txt = fmtJam(s.times[i]);
+    g.textAlign = k === 0 ? 'left' : (k === 2 ? 'right' : 'center');
+    g.fillText(txt, x, h - 5);
+  });
+  g.textAlign = 'left';
+
+  const X = i => padL + pw * i / (n - 1);
+  const Y = v => padT + ph * (1 - (v - lo) / (hi - lo));
+
+  const grad = g.createLinearGradient(0, padT, 0, padT + ph);
+  grad.addColorStop(0, s.color + '55'); grad.addColorStop(1, s.color + '00');
+
+  let first = null, last = null, lastV = null;
+  g.beginPath();
+  s.data.forEach((v, i) => {
+    if (v === null) return;
+    const x = X(i), y = Y(v);
+    if (first === null) { first = x; g.moveTo(x, y); } else g.lineTo(x, y);
+    last = x; lastV = v;
+  });
+  g.strokeStyle = s.color; g.lineWidth = 2; g.lineJoin = 'round'; g.stroke();
+  g.lineTo(last, padT + ph); g.lineTo(first, padT + ph); g.closePath();
+  g.fillStyle = grad; g.fill();
+
+  g.beginPath(); g.arc(last, Y(lastV), 3.5, 0, 7); g.fillStyle = s.color; g.fill();
+}
+
+// ===================== AMBIL DATA THINGSPEAK =====================
+function setStatus(text, color) {
+  document.getElementById('status').innerText = text;
+  document.getElementById('dot').style.background = color;
+}
+
+async function ambilData() {
+  const key = READ_API_KEY ? '&api_key=' + READ_API_KEY : '';
+  const url = 'https://api.thingspeak.com/channels/' + CHANNEL_ID +
+              '/feeds.json?results=' + jumlahData + key;
+  try {
+    const res  = await fetch(url);
+    const json = await res.json();
+    const feeds = json.feeds || [];
+
+    if (!feeds.length) {
+      document.getElementById('lastUpdate').innerText = 'Menunggu kiriman data pertama dari NodeMCU...';
+      setStatus('Belum ada data', '#8a9bb4');
+      return;
+    }
+
+    const times = feeds.map(f => new Date(f.created_at));
+    const latest = {};
+
+    SENSORS.forEach(s => {
+      s.times = times;
+      s.data = feeds.map(f => {
+        const v = parseFloat(f[s.field]);
+        return isNaN(v) ? null : v;
+      });
+      const ok = s.data.filter(v => v !== null);
+      const lv = ok.length ? s.data[s.data.length - 1] : null;
+      latest[s.field] = lv;
+      document.getElementById('v_' + s.field).innerText = lv === null ? '--' : lv.toFixed(s.dec);
+      document.getElementById('mn_' + s.field).innerText = ok.length ? Math.min(...ok).toFixed(s.dec) : '--';
+      document.getElementById('mx_' + s.field).innerText = ok.length ? Math.max(...ok).toFixed(s.dec) : '--';
+      drawChart(s);
+    });
+
+    const st = evaluasiStatus(latest);
+    setStatus(st.text, st.color);
+
+    const lastFeed = feeds[feeds.length - 1];
+    const waktu = new Date(lastFeed.created_at).toLocaleString('id-ID', { dateStyle:'medium', timeStyle:'medium' });
+    document.getElementById('lastUpdate').innerText =
+      'Data terakhir masuk: ' + waktu + ' (Entry #' + lastFeed.entry_id + ')';
+  } catch (e) {
+    setStatus('Gagal terhubung ke ThingSpeak', '#ef4444');
+    document.getElementById('lastUpdate').innerText = 'Periksa Channel ID, API Key, atau koneksi internet.';
+  }
+}
+
+// Pilihan jumlah data
+document.querySelectorAll('.toolbar button').forEach(b => {
+  b.addEventListener('click', () => {
+    document.querySelectorAll('.toolbar button').forEach(x => x.classList.remove('active'));
+    b.classList.add('active');
+    jumlahData = parseInt(b.dataset.n);
+    ambilData();
+  });
+});
+
+window.addEventListener('resize', () => SENSORS.forEach(drawChart));
+ambilData();
+setInterval(ambilData, REFRESH_MS);
+</script>
+</body>
+</html>
